@@ -56,6 +56,7 @@ try {
 function G([string[]]$A) { $ErrorActionPreference = 'Continue'; $r = @(& $env:STARTER_REAL_GIT @A 2>&1); if ($LASTEXITCODE) { throw ($r -join "`n") }; return $r }
 function Assert($Condition, $Message) { if (-not $Condition) { throw $Message } }
 function Case($Name) {
+    Write-Host "Fixture: $Name"
     $script:V = Join-Path $Root "$Name/My Vault $([char]0x7b14)$([char]0x8bb0)"
     $script:D = Join-Path $V '.obsidian/plugins/pi-plugin'
     $null = New-Item -ItemType Directory -Path $D -Force

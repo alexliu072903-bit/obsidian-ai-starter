@@ -195,7 +195,7 @@ function Push-PrivateBackup {
         }
     } finally { $env:GIT_INDEX_FILE = $PreviousIndex }
     Log "A conservative .gitignore is created only if missing. Existing history is preserved and will also leave this machine."
-    $Confirmation = Read-Host "Push to $GitHubUrl? Type 'push' to continue"
+    $Confirmation = Read-Host "Push to ${GitHubUrl}? Type 'push' to continue"
     if ($Confirmation -cne "push") { Fail "GitHub backup cancelled. No Git files were staged or pushed by this run." }
     if (-not $Existing) { Invoke-Native $GitPath @("-C", $VaultPath, "init", "-b", "main") }
     Invoke-Native $GitPath @("-C", $VaultPath, "diff", "--cached", "--quiet")
