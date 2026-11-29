@@ -16,6 +16,11 @@ VAULT_PATH=""
 GITHUB_URL=""
 PUSH_TO_GITHUB="false"
 BUILD_ROOT=""
+PUBLISH_STARTED=false
+PUBLISHED=()
+DEST_DIR=""
+CANDIDATE_DIR=""
+OLD_DIR=""
 
 log() {
   printf '  %s\n' "$1"
@@ -52,9 +57,27 @@ EOF
 }
 
 cleanup() {
-  if [[ -n "$BUILD_ROOT" && -d "$BUILD_ROOT" ]]; then
-    rm -rf -- "$BUILD_ROOT"
+  local status=$? file target
+  trap - EXIT
+  if [[ "$PUBLISH_STARTED" == true ]]; then
+    for file in "${PUBLISHED[@]}"; do
+      target="$DEST_DIR/$file"
+      # Roll back only content still owned by this run; preserve later edits/deletions.
+      if [[ -f "$target" ]] && cmp -s "$target" "$CANDIDATE_DIR/$file"; then
+        if [[ -f "$OLD_DIR/$file" ]]; then
+          if cp "$OLD_DIR/$file" "$DEST_DIR/.restore-$file-$$" && mv -f "$DEST_DIR/.restore-$file-$$" "$target"; then :
+          else printf '  ERR Could not restore %s; backup retained at %s\n' "$target" "$OLD_DIR" >&2; BUILD_ROOT=''; fi
+        else rm -f -- "$target"; fi
+      else
+        printf '  ERR Preserved later change to %s; inspect installation manually.\n' "$target" >&2
+      fi
+    done
   fi
+  if [[ -n "$DEST_DIR" && -d "$DEST_DIR" ]]; then
+    for file in main.js styles.css manifest.json data.json; do rm -f -- "$DEST_DIR/.install-$file-$$"; done
+  fi
+  if [[ -n "$BUILD_ROOT" && -d "$BUILD_ROOT" ]]; then rm -rf -- "$BUILD_ROOT"; fi
+  exit "$status"
 }
 
 trap cleanup EXIT
@@ -91,18 +114,19 @@ let data = {};
 if (fs.existsSync(path)) {
   try {
     data = JSON.parse(fs.readFileSync(path, "utf8"));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("settings must be a JSON object");
   } catch (error) {
     throw new Error(`Cannot parse existing plugin settings at ${path}: ${error.message}`);
   }
 }
 
 data.piBinaryPath = piBinaryPath;
-data.workingDirectory ??= "";
-data.defaultProvider ??= "";
-data.defaultModel ??= "";
-data.sessionSaveDir ??= "Pi-Sessions";
-data.persistSessions ??= true;
-data.thinkingLevel ??= "medium";
+for (const [key, value] of Object.entries({
+  workingDirectory: "", defaultProvider: "", defaultModel: "",
+  sessionSaveDir: "Pi-Sessions", persistSessions: true, thinkingLevel: "medium"
+})) {
+  if (!Object.prototype.hasOwnProperty.call(data, key)) data[key] = value;
+}
 
 fs.writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, "utf8");
 NODE
@@ -136,53 +160,57 @@ push_private_backup() {
   log "Preparing an optional GitHub backup."
   log "Use an empty PRIVATE repository. This script cannot verify repository visibility."
 
-  if [[ ! -d "$VAULT_PATH/.git" ]]; then
-    git -C "$VAULT_PATH" init
-    git -C "$VAULT_PATH" branch -M main
-    ok "Initialized Git in the vault"
+  local existing=false current_branch=main current_origin='' remote_refs top
+  if top=$(git -C "$VAULT_PATH" rev-parse --show-toplevel 2>/dev/null); then
+    [[ "$top" == "$VAULT_PATH" ]] || die "Vault is inside a parent Git repository."
+    existing=true
+    current_branch=$(git -C "$VAULT_PATH" symbolic-ref --quiet --short HEAD) || die "Detached HEAD; check out the intended backup branch first."
+    git -C "$VAULT_PATH" diff --cached --quiet || die "The vault already has staged Git changes. Commit or unstage them before using --push."
+    if git -C "$VAULT_PATH" remote | grep -qx origin; then
+      current_origin=$(git -C "$VAULT_PATH" remote get-url --all origin)
+      [[ "$current_origin" == "$GITHUB_URL" && "$(git -C "$VAULT_PATH" remote get-url --push --all origin)" == "$GITHUB_URL" ]] || die "Existing origin does not match --github-url."
+    fi
+  else
+    [[ ! -e "$VAULT_PATH/.git" ]] || die "Invalid Git metadata in vault."
   fi
+  remote_refs=$(git -C "$VAULT_PATH" ls-remote "$GITHUB_URL") || die "Cannot access the backup remote. Check the URL and Git authentication."
+  [[ -z "$remote_refs" ]] || die "The remote is not empty. Refusing to overwrite or merge automatically."
 
-  if ! git -C "$VAULT_PATH" diff --cached --quiet; then
-    die "The vault already has staged Git changes. Commit or unstage them before using --push."
+  printf '\nBackup preview (file snapshot; existing history is also pushed on %s):\n' "$current_branch"
+  local preview_index="$BUILD_ROOT/backup-preview.index" preview_git="$BUILD_ROOT/backup-preview.git"
+  local preview_excludes="$BUILD_ROOT/backup-excludes" original_index
+  # Stage into a disposable index to preview actual paths without touching the vault index.
+  if [[ -f "$VAULT_PATH/.gitignore" ]]; then : > "$preview_excludes"
+  else
+    printf '%s\n' '.obsidian/workspace.json' '.obsidian/workspace-mobile.json' '.obsidian/plugins/*/data.json' '.trash/' '.DS_Store' > "$preview_excludes"
   fi
-
-  write_gitignore_if_missing
-
-  local current_origin
-  current_origin="$(git -C "$VAULT_PATH" remote get-url origin 2>/dev/null || true)"
-  if [[ -n "$current_origin" && "$current_origin" != "$GITHUB_URL" ]]; then
-    die "Existing origin does not match --github-url. Refusing to push to an unexpected repository."
+  if [[ "$existing" == true ]]; then
+    original_index="$(git -C "$VAULT_PATH" rev-parse --absolute-git-dir)/index"
+    [[ ! -f "$original_index" ]] || cp "$original_index" "$preview_index"
+    GIT_INDEX_FILE="$preview_index" git -C "$VAULT_PATH" -c "core.excludesFile=$preview_excludes" add -- .
+    GIT_INDEX_FILE="$preview_index" git -C "$VAULT_PATH" ls-files
+  else
+    git init --bare -q "$preview_git"
+    git --git-dir="$preview_git" --work-tree="$VAULT_PATH" -c "core.excludesFile=$preview_excludes" add -- .
+    git --git-dir="$preview_git" --work-tree="$VAULT_PATH" ls-files
   fi
-  if [[ -z "$current_origin" ]]; then
-    git -C "$VAULT_PATH" remote add origin "$GITHUB_URL"
-  fi
-
-  local remote_refs
-  if ! remote_refs="$(git -C "$VAULT_PATH" ls-remote origin 2>/dev/null)"; then
-    die "Cannot access the GitHub repository. Check the URL and Git authentication."
-  fi
-  [[ -z "$remote_refs" ]] || die "The GitHub repository is not empty. Refusing to overwrite or merge automatically."
-
-  git -C "$VAULT_PATH" add .
-  printf '\nFiles staged for the initial backup:\n'
-  git -C "$VAULT_PATH" status --short
-  printf '\nPush these files to %s? Type "push" to continue: ' "$GITHUB_URL"
-
+  log "A conservative .gitignore is created only if missing. Existing history is preserved and will also leave this machine."
+  printf '\nPush to %s? Type "push" to continue: ' "$GITHUB_URL"
   local confirmation
-  read -r confirmation
-  if [[ "$confirmation" != "push" ]]; then
-    git -C "$VAULT_PATH" reset --quiet
-    die "GitHub backup cancelled. No files were pushed."
-  fi
-
+  read -r confirmation || confirmation=''
+  [[ "$confirmation" == push ]] || die "GitHub backup cancelled. No Git files were staged or pushed by this run."
+  if [[ "$existing" == false ]]; then git -C "$VAULT_PATH" init -b main; fi
+  git -C "$VAULT_PATH" diff --cached --quiet || die "Index changed during preview; refusing to stage."
+  if [[ -z "$current_origin" ]]; then git -C "$VAULT_PATH" remote add origin "$GITHUB_URL"; fi
+  write_gitignore_if_missing
+  git -C "$VAULT_PATH" add -- .
   if git -C "$VAULT_PATH" diff --cached --quiet; then
     ok "No new vault files to commit"
   else
     git -C "$VAULT_PATH" commit -m "Initial private Obsidian vault backup"
   fi
 
-  git -C "$VAULT_PATH" branch -M main
-  git -C "$VAULT_PATH" push -u origin main
+  git -C "$VAULT_PATH" push -u origin "$current_branch" || die "Push failed. Local commit retained; resolve the remote issue and retry git push -u origin $current_branch."
   ok "Vault pushed to GitHub"
 }
 
@@ -258,11 +286,38 @@ npm --prefix "$PLUGIN_DIR" run build
 ok "Plugin built"
 
 DEST_DIR="$VAULT_PATH/.obsidian/plugins/pi-plugin"
+CANDIDATE_DIR="$BUILD_ROOT/candidate"
+OLD_DIR="$BUILD_ROOT/installed-backup"
+mkdir -p "$CANDIDATE_DIR" "$OLD_DIR"
+for directory in "$VAULT_PATH/.obsidian" "$VAULT_PATH/.obsidian/plugins" "$DEST_DIR"; do
+  [[ ! -L "$directory" ]] || die "Plugin directory is a symlink: $directory"
+done
+for file in main.js styles.css manifest.json; do
+  [[ -f "$PLUGIN_DIR/$file" && ! -L "$PLUGIN_DIR/$file" && -s "$PLUGIN_DIR/$file" ]] || die "Build artifact missing or invalid: $file"
+  cp "$PLUGIN_DIR/$file" "$CANDIDATE_DIR/$file"
+done
+for file in main.js styles.css manifest.json data.json; do
+  [[ ! -L "$DEST_DIR/$file" && ( ! -e "$DEST_DIR/$file" || -f "$DEST_DIR/$file" ) ]] || die "Installed target is not an ordinary file: $file"
+  if [[ -f "$DEST_DIR/$file" ]]; then cp "$DEST_DIR/$file" "$OLD_DIR/$file"; fi
+done
+if [[ -f "$OLD_DIR/data.json" ]]; then cp "$OLD_DIR/data.json" "$CANDIDATE_DIR/data.json"; fi
+configure_plugin_data "$CANDIDATE_DIR/data.json" "$PI_BINARY"
+# Compare the entire managed file set just before the first publication write.
+for file in main.js styles.css manifest.json data.json; do
+  if [[ -f "$OLD_DIR/$file" ]]; then cmp -s "$OLD_DIR/$file" "$DEST_DIR/$file" || die "Plugin changed while preparing installation: $file"
+  else [[ ! -e "$DEST_DIR/$file" ]] || die "Plugin appeared while preparing installation: $file"; fi
+done
 mkdir -p "$DEST_DIR"
-cp "$PLUGIN_DIR/main.js" "$DEST_DIR/main.js"
-cp "$PLUGIN_DIR/styles.css" "$DEST_DIR/styles.css"
-cp "$PLUGIN_DIR/manifest.json" "$DEST_DIR/manifest.json"
-configure_plugin_data "$DEST_DIR/data.json" "$PI_BINARY"
+PUBLISH_STARTED=true
+for file in main.js styles.css manifest.json data.json; do
+  cp "$CANDIDATE_DIR/$file" "$DEST_DIR/.install-$file-$$"
+  # Detect edits since the pre-publication comparison for each remaining target.
+  if [[ -f "$OLD_DIR/$file" ]]; then cmp -s "$OLD_DIR/$file" "$DEST_DIR/$file" || die "Plugin changed during installation: $file"
+  else [[ ! -e "$DEST_DIR/$file" ]] || die "Plugin appeared during installation: $file"; fi
+  mv -f "$DEST_DIR/.install-$file-$$" "$DEST_DIR/$file"
+  PUBLISHED+=("$file")
+done
+PUBLISH_STARTED=false
 ok "Plugin installed in the vault"
 
 push_private_backup

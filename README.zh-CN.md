@@ -1,5 +1,7 @@
 # Obsidian AI Starter
 
+![Notes, a chat window and a small tool arranged on a workbench](docs/assets/cover.webp)
+
 [English](README.md) | **中文**
 
 一套可复现的安装方案，让 Pi coding agent 在 Windows 或 macOS 的现有 Obsidian vault 中运行。
@@ -62,10 +64,17 @@ Set-ExecutionPolicy -Scope Process Bypass
 3. 安装固定版本的 Pi 与 `pi-obsidian-vault`；
 4. 获取固定 commit 的 `obsidian-pi-plugin`；
 5. 应用跨平台兼容补丁并构建插件；
-6. 把插件复制到 `.obsidian/plugins/pi-plugin/`；
-7. 写入 Pi 的绝对路径，同时保留已有插件数据。
+6. 在临时目录备齐三份插件文件，校验并合并已有 settings，形成完整候选；
+7. 发布到 `.obsidian/plugins/pi-plugin/`，写入 Pi 路径，保留自定义设置和无关插件文件。
 
 任意原生命令失败都会立即终止安装。临时构建目录相互隔离，并会在脚本退出时删除。
+
+## 重复安装与失败恢复
+
+- 已有 settings 必须是有效 JSON 对象。未知字段、已设默认值（包括 `false` / `null`）和无关插件文件会保留；`piBinaryPath` 更新为本次安装的 Pi 路径。
+- 补丁、构建、缺文件或 JSON 校验失败时，不覆盖已安装插件与 settings。发布前核对候选所基于的旧文件；普通复制/替换失败时恢复本次已发布文件，同时保留随后发生的用户修改。
+- 如果恢复本身失败，提示备份位置并保留临时备份。无法保证断电或强制杀进程时四个文件一起原子更新；遇到这类中断请检查插件文件后重新运行。
+- Pi 与 vault tools 的全局安装先于插件发布，插件失败不会回滚已安装的工具。可选备份失败时，已成功安装的插件仍保留。
 
 ## 在 Obsidian 内完成配置
 
@@ -114,8 +123,10 @@ GitHub 备份默认关闭，只能使用空的 **private repository**。
 
 - 拒绝非空远程仓库；
 - 拒绝替换地址不一致的已有 `origin`；
-- 展示所有待提交文件；
+- 用临时 index 预览候选备份文件；
 - 要求你手动输入 `push`。
+
+已有仓库保留当前分支与所有 refs，不会把非 main 分支改名，也不会覆盖另一个 main；新仓库才初始化 main。detached HEAD、父仓库、已有暂存内容、origin 冲突或非空远端会在 Git 写入前拒绝。取消确认不会暂存或推送文件。只有 push 退出码为 0 才报告备份成功；失败时保留本地提交，修复远端问题后重试。现有历史也会推送，ignore 不会清理历史，请确认历史适合离开本机。已有 `.gitignore` 原样保留；新建的规则仅排除部分内部文件，不提供敏感信息扫描。
 
 脚本无法判断 GitHub 仓库是否为 private。确认无误后再批准上传。
 
@@ -136,6 +147,10 @@ Pi 是本地 coding agent，不是 vault sandbox。它拥有当前系统用户�
 | `sigilmakes/obsidian-pi-plugin` | `3ccd701160009d256528ee7794e80ee95b380a74` |
 
 固定版本用于保证安装结果可复现。升级这些值前，需要同时验证 Windows 和 macOS。
+
+## 验证范围
+
+`bash tests/test-macos-installer.sh` 使用真实 Node settings 合并、真实临时 Git 仓库及本地 bare remote；只替换网络下载、npm/Pi 安装与构建边界。Windows 的 `tests/test-windows-installer.ps1` 执行真实 PowerShell JSON 合并和 Git，CI 分别运行 Windows PowerShell 5.1、PowerShell 7 及 macOS Bash。Windows 结果以对应 CI 为准，不能从 macOS 通过推断。未启动用户 Obsidian、访问真实 vault、下载外部依赖或验证登录与对话链路。
 
 ## License
 

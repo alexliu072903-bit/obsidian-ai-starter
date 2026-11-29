@@ -1,4 +1,4 @@
-# Obsidian AI Starter — Windows setup
+# Obsidian AI Starter - Windows setup
 
 [CmdletBinding()]
 param(
@@ -44,6 +44,7 @@ function Invoke-Native {
         [string[]]$Arguments = @()
     )
 
+    $ErrorActionPreference = "Continue"
     & $FilePath @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "$FilePath failed with exit code $LASTEXITCODE."
@@ -59,6 +60,7 @@ function Get-NativeOutput {
         [string[]]$Arguments = @()
     )
 
+    $ErrorActionPreference = "Continue"
     $Output = & $FilePath @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "$FilePath failed with exit code $LASTEXITCODE."
@@ -67,11 +69,12 @@ function Get-NativeOutput {
 }
 
 function Require-Command([string]$Name) {
-    $Command = Get-Command $Name -ErrorAction SilentlyContinue
+    $Command = Get-Command $Name -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $Command) {
         Fail "$Name is not installed or not available on PATH."
     }
-    return $Command.Source
+    if ($Command.Source) { return $Command.Source }
+    return $Command.Name
 }
 
 function Set-PluginData {
@@ -85,7 +88,8 @@ function Set-PluginData {
 
     if (Test-Path $DataPath) {
         try {
-            $Data = Get-Content $DataPath -Raw | ConvertFrom-Json
+            $Data = Get-Content -LiteralPath $DataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -eq $Data -or $Data -isnot [PSCustomObject]) { throw "Settings must be a JSON object." }
         }
         catch {
             Fail "Cannot parse existing plugin settings at ${DataPath}: $($_.Exception.Message)"
@@ -111,7 +115,8 @@ function Set-PluginData {
         }
     }
 
-    $Data | ConvertTo-Json -Depth 20 | Set-Content $DataPath -Encoding UTF8
+    $Json = $Data | ConvertTo-Json -Depth 100
+    [IO.File]::WriteAllText($DataPath, "$Json`n", (New-Object Text.UTF8Encoding($false)))
 }
 
 function Write-GitIgnoreIfMissing {
@@ -127,7 +132,7 @@ function Write-GitIgnoreIfMissing {
 .obsidian/plugins/*/data.json
 .trash/
 .DS_Store
-"@ | Set-Content $GitIgnorePath -Encoding UTF8
+"@ | ForEach-Object { [IO.File]::WriteAllText($GitIgnorePath, "$_`n", (New-Object Text.UTF8Encoding($false))) }
     Ok "Created a conservative Obsidian .gitignore"
 }
 
@@ -143,41 +148,60 @@ function Push-PrivateBackup {
     Log "Preparing an optional GitHub backup."
     Log "Use an empty PRIVATE repository. This script cannot verify repository visibility."
 
-    if (-not (Test-Path (Join-Path $VaultPath ".git"))) {
-        Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "init")
-        Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "branch", "-M", "main")
-        Ok "Initialized Git in the vault"
-    }
+    $Existing = $false
+    $CurrentBranch = "main"
+    $ExistingOrigin = ""
+    $ErrorActionPreference = "Continue"
+    $Top = & $GitPath -C $VaultPath rev-parse --show-toplevel 2>$null
+    $TopExit = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($TopExit -eq 0) {
+        if ([IO.Path]::GetFullPath($Top) -ne $VaultPath) { Fail "Vault is inside a parent Git repository." }
+        $Existing = $true
+        $CurrentBranch = Get-NativeOutput $GitPath @("-C", $VaultPath, "symbolic-ref", "--quiet", "--short", "HEAD")
+        Invoke-Native $GitPath @("-C", $VaultPath, "diff", "--cached", "--quiet")
+        $Remotes = @(Get-NativeOutput $GitPath @("-C", $VaultPath, "remote"))
+        if ($Remotes -contains "origin") {
+            $ExistingOrigin = Get-NativeOutput $GitPath @("-C", $VaultPath, "remote", "get-url", "--all", "origin")
+            $PushOrigin = Get-NativeOutput $GitPath @("-C", $VaultPath, "remote", "get-url", "--push", "--all", "origin")
+            if ($ExistingOrigin -cne $GitHubUrl -or $PushOrigin -cne $GitHubUrl) { Fail "Existing origin does not match -GitHubUrl." }
+        }
+    } elseif (Test-Path -LiteralPath (Join-Path $VaultPath ".git")) { Fail "Invalid Git metadata in vault." }
 
-    Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "diff", "--cached", "--quiet")
+    $RemoteRefs = Get-NativeOutput $GitPath @("-C", $VaultPath, "ls-remote", $GitHubUrl)
+    if ($RemoteRefs) { Fail "The remote is not empty. Refusing to overwrite or merge automatically." }
+    Write-Host "Backup preview (file snapshot; existing history is also pushed on $CurrentBranch):"
+    $PreviewIndex = Join-Path $BuildRoot "backup-preview.index"
+    $PreviewGit = Join-Path $BuildRoot "backup-preview.git"
+    $PreviewExcludes = Join-Path $BuildRoot "backup-excludes"
+    $Exclusions = ""
+    if (-not (Test-Path -LiteralPath (Join-Path $VaultPath ".gitignore"))) {
+        $Exclusions = ".obsidian/workspace.json`n.obsidian/workspace-mobile.json`n.obsidian/plugins/*/data.json`n.trash/`n.DS_Store`n"
+    }
+    [IO.File]::WriteAllText($PreviewExcludes, $Exclusions, (New-Object Text.UTF8Encoding($false)))
+    $PreviousIndex = $env:GIT_INDEX_FILE
+    try {
+        if ($Existing) {
+            $GitDir = Get-NativeOutput $GitPath @("-C", $VaultPath, "rev-parse", "--absolute-git-dir")
+            $OriginalIndex = Join-Path $GitDir "index"
+            if (Test-Path -LiteralPath $OriginalIndex) { Copy-Item -LiteralPath $OriginalIndex -Destination $PreviewIndex }
+            $env:GIT_INDEX_FILE = $PreviewIndex
+            Invoke-Native $GitPath @("-C", $VaultPath, "-c", "core.excludesFile=$PreviewExcludes", "add", "--", ".")
+            Invoke-Native $GitPath @("-C", $VaultPath, "ls-files")
+        } else {
+            Invoke-Native $GitPath @("init", "--bare", "-q", $PreviewGit)
+            Invoke-Native $GitPath @("--git-dir=$PreviewGit", "--work-tree=$VaultPath", "-c", "core.excludesFile=$PreviewExcludes", "add", "--", ".")
+            Invoke-Native $GitPath @("--git-dir=$PreviewGit", "--work-tree=$VaultPath", "ls-files")
+        }
+    } finally { $env:GIT_INDEX_FILE = $PreviousIndex }
+    Log "A conservative .gitignore is created only if missing. Existing history is preserved and will also leave this machine."
+    $Confirmation = Read-Host "Push to ${GitHubUrl}? Type 'push' to continue"
+    if ($Confirmation -cne "push") { Fail "GitHub backup cancelled. No Git files were staged or pushed by this run." }
+    if (-not $Existing) { Invoke-Native $GitPath @("-C", $VaultPath, "init", "-b", "main") }
+    Invoke-Native $GitPath @("-C", $VaultPath, "diff", "--cached", "--quiet")
+    if (-not $ExistingOrigin) { Invoke-Native $GitPath @("-C", $VaultPath, "remote", "add", "origin", $GitHubUrl) }
     Write-GitIgnoreIfMissing
-
-    $ExistingOrigin = & $GitPath -C $VaultPath remote get-url origin 2>$null
-    $OriginExitCode = $LASTEXITCODE
-    if ($OriginExitCode -eq 0 -and $ExistingOrigin -ne $GitHubUrl) {
-        Fail "Existing origin does not match -GitHubUrl. Refusing to push to an unexpected repository."
-    }
-    if ($OriginExitCode -ne 0) {
-        Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "remote", "add", "origin", $GitHubUrl)
-    }
-
-    $RemoteRefs = Get-NativeOutput -FilePath $GitPath -Arguments @("-C", $VaultPath, "ls-remote", "origin")
-    if ($RemoteRefs) {
-        Fail "The GitHub repository is not empty. Refusing to overwrite or merge automatically."
-    }
-
-    Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "add", ".")
-    Write-Host ""
-    Write-Host "Files staged for the initial backup:"
-    Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "status", "--short")
-    Write-Host ""
-    $Confirmation = Read-Host "Push these files to $GitHubUrl? Type 'push' to continue"
-
-    if ($Confirmation -ne "push") {
-        Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "reset", "--quiet")
-        Fail "GitHub backup cancelled. No files were pushed."
-    }
-
+    Invoke-Native $GitPath @("-C", $VaultPath, "add", "--", ".")
     & $GitPath -C $VaultPath diff --cached --quiet
     if ($LASTEXITCODE -eq 0) {
         Ok "No new vault files to commit"
@@ -191,23 +215,23 @@ function Push-PrivateBackup {
         Fail "git diff failed with exit code $LASTEXITCODE."
     }
 
-    Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "branch", "-M", "main")
-    Invoke-Native -FilePath $GitPath -Arguments @("-C", $VaultPath, "push", "-u", "origin", "main")
+    try { Invoke-Native $GitPath @("-C", $VaultPath, "push", "-u", "origin", $CurrentBranch) }
+    catch { Fail "Push failed. Local commit retained; resolve the remote issue and retry git push -u origin $CurrentBranch. $_" }
     Ok "Vault pushed to GitHub"
 }
 
 Write-Host ""
-Write-Host "Obsidian AI Starter — Windows setup" -ForegroundColor Magenta
+Write-Host "Obsidian AI Starter - Windows setup" -ForegroundColor Magenta
 Write-Host ""
 
 if ($PSVersionTable.PSEdition -eq "Core" -and -not $IsWindows) {
     Fail "This script supports Windows only. Use scripts/setup.sh on macOS."
 }
 
-if (-not (Test-Path $VaultPath -PathType Container)) {
+if (-not (Test-Path -LiteralPath $VaultPath -PathType Container)) {
     Fail "Vault path not found: $VaultPath"
 }
-$VaultPath = (Resolve-Path $VaultPath).Path
+$VaultPath = (Resolve-Path -LiteralPath $VaultPath).Path
 if (-not (Test-Path (Join-Path $VaultPath ".obsidian") -PathType Container)) {
     Fail "The selected folder is not an Obsidian vault: .obsidian is missing."
 }
@@ -237,7 +261,7 @@ Log "Installing Pi $PiVersion..."
 Invoke-Native -FilePath $NpmPath -Arguments @(
     "install", "-g", "--ignore-scripts", "@earendil-works/pi-coding-agent@$PiVersion"
 )
-$PiCommand = Get-Command "pi.cmd" -ErrorAction SilentlyContinue
+$PiCommand = Get-Command "pi.cmd" -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $PiCommand) {
     Fail "Pi installed but pi.cmd was not found on PATH."
 }
@@ -256,6 +280,7 @@ $BuildRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("obsidian-ai-starter-"
 $PluginDir = Join-Path $BuildRoot "obsidian-pi-plugin"
 New-Item -ItemType Directory -Force $PluginDir | Out-Null
 
+$KeepBuild = $false
 try {
     Log "Fetching the pinned Obsidian Pi plugin..."
     Invoke-Native -FilePath $GitPath -Arguments @("init", $PluginDir)
@@ -271,20 +296,76 @@ try {
     Ok "Plugin built"
 
     $DestDir = Join-Path $VaultPath ".obsidian\plugins\pi-plugin"
-    New-Item -ItemType Directory -Force $DestDir | Out-Null
-    Copy-Item (Join-Path $PluginDir "main.js") (Join-Path $DestDir "main.js") -Force
-    Copy-Item (Join-Path $PluginDir "styles.css") (Join-Path $DestDir "styles.css") -Force
-    Copy-Item (Join-Path $PluginDir "manifest.json") (Join-Path $DestDir "manifest.json") -Force
-    Set-PluginData -DataPath (Join-Path $DestDir "data.json") -PiBinaryPath $PiPath
+    $CandidateDir = Join-Path $BuildRoot "candidate"
+    $OldDir = Join-Path $BuildRoot "installed-backup"
+    New-Item -ItemType Directory -Path $CandidateDir, $OldDir | Out-Null
+    foreach ($Directory in @((Join-Path $VaultPath ".obsidian"), (Join-Path $VaultPath ".obsidian\plugins"), $DestDir)) {
+        if (Test-Path -LiteralPath $Directory) {
+            if ((Get-Item -Force -LiteralPath $Directory).Attributes -band [IO.FileAttributes]::ReparsePoint) { Fail "Plugin directory is a link: $Directory" }
+        }
+    }
+    foreach ($File in @("main.js", "styles.css", "manifest.json")) {
+        $Artifact = Join-Path $PluginDir $File
+        if (-not (Test-Path -LiteralPath $Artifact -PathType Leaf) -or (Get-Item -LiteralPath $Artifact).Length -eq 0) { Fail "Build artifact missing or invalid: $File" }
+        Copy-Item -LiteralPath $Artifact -Destination (Join-Path $CandidateDir $File)
+    }
+    $ManagedFiles = @("main.js", "styles.css", "manifest.json", "data.json")
+    foreach ($File in $ManagedFiles) {
+        $Target = Join-Path $DestDir $File
+        if (Test-Path -LiteralPath $Target) {
+            $Item = Get-Item -Force -LiteralPath $Target
+            if ($Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Fail "Installed target is not an ordinary file: $Target" }
+            Copy-Item -LiteralPath $Target -Destination (Join-Path $OldDir $File)
+        }
+    }
+    $OldData = Join-Path $OldDir "data.json"
+    if (Test-Path -LiteralPath $OldData) { Copy-Item -LiteralPath $OldData -Destination (Join-Path $CandidateDir "data.json") }
+    Set-PluginData -DataPath (Join-Path $CandidateDir "data.json") -PiBinaryPath $PiPath
+    function Same-File([string]$A, [string]$B) {
+        return ((Test-Path -LiteralPath $A -PathType Leaf) -and (Test-Path -LiteralPath $B -PathType Leaf) -and
+            (Get-FileHash -LiteralPath $A -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $B -Algorithm SHA256).Hash)
+    }
+    function Assert-Original([string]$File) {
+        $Old = Join-Path $OldDir $File; $Target = Join-Path $DestDir $File
+        if (Test-Path -LiteralPath $Old) { if (-not (Same-File $Old $Target)) { Fail "Plugin changed while preparing installation: $File" } }
+        elseif (Test-Path -LiteralPath $Target) { Fail "Plugin appeared while preparing installation: $File" }
+    }
+    foreach ($File in $ManagedFiles) { Assert-Original $File }
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    $Published = @()
+    try {
+        foreach ($File in $ManagedFiles) {
+            $Temporary = Join-Path $DestDir ".install-$File-$PID"
+            Copy-Item -LiteralPath (Join-Path $CandidateDir $File) -Destination $Temporary
+            Assert-Original $File
+            Move-Item -LiteralPath $Temporary -Destination (Join-Path $DestDir $File) -Force
+            $Published += $File
+        }
+    } catch {
+        foreach ($File in $Published) {
+            $Target = Join-Path $DestDir $File
+            if (Same-File $Target (Join-Path $CandidateDir $File)) {
+                try {
+                    if (Test-Path -LiteralPath (Join-Path $OldDir $File)) {
+                        $Restore = Join-Path $DestDir ".restore-$File-$PID"
+                        Copy-Item -LiteralPath (Join-Path $OldDir $File) -Destination $Restore
+                        Move-Item -LiteralPath $Restore -Destination $Target -Force
+                    } else { Remove-Item -LiteralPath $Target -Force }
+                } catch { Write-Warning "Could not restore $Target. Backup retained at $OldDir"; $KeepBuild = $true }
+            } else { Write-Warning "Preserved later change to $Target; inspect installation manually." }
+        }
+        throw
+    } finally {
+        foreach ($File in $ManagedFiles) { Remove-Item -LiteralPath (Join-Path $DestDir ".install-$File-$PID") -Force -ErrorAction SilentlyContinue }
+    }
     Ok "Plugin installed in the vault"
+    Push-PrivateBackup
 }
 finally {
-    if (Test-Path $BuildRoot) {
+    if (-not $KeepBuild -and (Test-Path -LiteralPath $BuildRoot)) {
         Remove-Item $BuildRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-
-Push-PrivateBackup
 
 Write-Host ""
 Write-Host "Setup complete." -ForegroundColor Green

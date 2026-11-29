@@ -90,5 +90,9 @@ Success means:
 - Pi has the permissions of the local user account; the vault working directory is not a sandbox.
 - The installer must never request or log an API key.
 - GitHub backup is opt-in and requires an explicit file preview plus confirmation.
+- Existing Git branches/refs must be preserved, including a non-main current branch and any separate main ref. Detached HEAD, pre-staged input, mismatched origin, parent repository or non-empty remote are refused before Git writes. Cancellation stages and pushes nothing.
+- Existing history is also pushed; a new ignore file does not clean history. Report backup success only after push exit 0. A failed push keeps the local commit and installed plugin for retry.
+- Invalid settings, patch/build/missing-artifact failures must preserve the old plugin/settings. Publication uses a complete candidate and restores only content still belonging to this run after ordinary copy/replace failure. Preserve unrelated plugin files and custom/default settings; only update piBinaryPath to the installed executable.
+- Windows 10/11 keeps its Windows PowerShell 5.1 entry point; no new PowerShell/Python runtime is required. Check the platform CI result before claiming Windows verification.
 - The installer cannot verify repository visibility; the user must confirm the repository is private.
 - Do not weaken these checks to make an installation appear successful.

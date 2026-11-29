@@ -1,0 +1,25 @@
+name: Installer fixtures
+on: [push, pull_request]
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: bash tests/test-macos-installer.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Windows PowerShell 5.1 fixtures
+        shell: powershell
+        run: ./tests/test-windows-installer.ps1
+      - name: PowerShell 7 fixtures
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/test-windows-installer.ps1
