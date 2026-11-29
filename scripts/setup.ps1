@@ -1,4 +1,4 @@
-# Obsidian AI Starter — Windows setup
+# Obsidian AI Starter - Windows setup
 
 [CmdletBinding()]
 param(
@@ -69,7 +69,7 @@ function Get-NativeOutput {
 }
 
 function Require-Command([string]$Name) {
-    $Command = Get-Command $Name -ErrorAction SilentlyContinue
+    $Command = Get-Command $Name -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $Command) {
         Fail "$Name is not installed or not available on PATH."
     }
@@ -221,7 +221,7 @@ function Push-PrivateBackup {
 }
 
 Write-Host ""
-Write-Host "Obsidian AI Starter — Windows setup" -ForegroundColor Magenta
+Write-Host "Obsidian AI Starter - Windows setup" -ForegroundColor Magenta
 Write-Host ""
 
 if ($PSVersionTable.PSEdition -eq "Core" -and -not $IsWindows) {
@@ -261,7 +261,7 @@ Log "Installing Pi $PiVersion..."
 Invoke-Native -FilePath $NpmPath -Arguments @(
     "install", "-g", "--ignore-scripts", "@earendil-works/pi-coding-agent@$PiVersion"
 )
-$PiCommand = Get-Command "pi.cmd" -ErrorAction SilentlyContinue
+$PiCommand = Get-Command "pi.cmd" -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $PiCommand) {
     Fail "Pi installed but pi.cmd was not found on PATH."
 }

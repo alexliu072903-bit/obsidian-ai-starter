@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $Root = Join-Path ([IO.Path]::GetTempPath()) "starter-test-$([Guid]::NewGuid())"
 $Bin = Join-Path $Root 'bin'
 $null = New-Item -ItemType Directory -Path $Bin -Force
-$env:STARTER_REAL_GIT = (Get-Command git.exe -CommandType Application).Source
+$env:STARTER_REAL_GIT = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
 $env:STARTER_SCRIPT = (Resolve-Path (Join-Path $PSScriptRoot '../scripts/setup.ps1')).Path
 $env:GIT_CONFIG_NOSYSTEM = '1'; $env:GIT_CONFIG_GLOBAL = Join-Path $Root 'empty-config'
 $env:GIT_AUTHOR_NAME = 'Fixture'; $env:GIT_AUTHOR_EMAIL = 'fixture@example.test'
